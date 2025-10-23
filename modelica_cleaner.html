@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Modelica Cleaner — annotation・コメント除去</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,'Hiragino Kaku Gothic ProN',Meiryo,Arial;margin:0;padding:20px;background:#f6f8fb;color:#0b1220}
+    h1{font-size:1.25rem;margin:0 0 12px}
+    .container{max-width:1100px;margin:0 auto}
+    textarea{width:100%;min-height:220px;padding:12px;border-radius:8px;border:1px solid #cbd5e1;background:white;box-shadow:0 1px 0 rgba(11,18,32,0.03);font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, 'Courier New', monospace;font-size:13px;line-height:1.4}
+    .row{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:12px}
+    .controls{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+    button{background:#0f172a;color:white;border:none;padding:8px 12px;border-radius:8px;cursor:pointer}
+    button.secondary{background:#475569}
+    .note{font-size:0.9rem;color:#334155;margin-top:8px}
+    label{font-weight:600;font-size:0.95rem}
+    .options{margin-top:8px;display:flex;gap:12px;align-items:center}
+    footer{margin-top:20px;color:#475569;font-size:0.85rem}
+    .small{font-size:0.85rem;color:#64748b}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Modelica Cleaner — annotation とコメントを削除</h1>
+    <p class="small">Modelica テキストを左の入力欄に貼り付けてください。右側に annotation とコメントなどを除去したコードが表示されます。コピーや .mo としてダウンロードできます。</p>
+
+    <div class="row">
+      <div>
+        <label for="input">入力（Modelica ソース）</label>
+        <textarea id="input" placeholder="ここに Modelica コードを貼り付け"></textarea>
+
+        <div class="options">
+          <label><input type="checkbox" id="removeCommentAttr" checked> comment属性（comment=...）を削除</label>
+          <label><input type="checkbox" id="removeInfoAttr" checked> info / documentation 属性を削除</label>
+        </div>
+
+        <div class="controls">
+          <button id="cleanBtn">Clean（除去実行）</button>
+          <button id="formatBtn" class="secondary">簡易フォーマット（インデント調整）</button>
+          <button id="clearBtn" class="secondary">クリア</button>
+        </div>
+      </div>
+
+      <div>
+        <label for="output">出力（annotation・コメント除去後）</label>
+        <textarea id="output" placeholder="ここにクリーンな Modelica が表示されます"></textarea>
+
+        <div class="controls">
+          <button id="copyBtn">クリップボードにコピー</button>
+          <button id="downloadBtn" class="secondary">.mo をダウンロード</button>
+        </div>
+
+        <p class="note">注意: このツールは構文木 (AST) を完全解析するものではありません。文字列リテラル内や特殊な構文に対しては安全な処理を試みますが、極端なケースでは誤除去の可能性があります。問題があれば、ソースの該当箇所を見せてください。</p>
+      </div>
+    </div>
+
+    <footer>作成: Modelica Cleaner — 簡易ツール</footer>
+  </div>
+
+<script>
+// 主な処理：文字列を一文字ずつ走査して、文字列リテラル・コメント・annotation(...) を安全に検出して除去する。
+function cleanModelica(src, opts){
+  let i=0, n=src.length;
+  let out = '';
+  let inString = false, stringDelim = '';
+  let escape = false;
+
+  function startsWordAt(pos, word){
+    // check word boundary (前後が識別子文字でない)
+    if(pos + word.length > n) return false;
+    if(src.substr(pos, word.length) !== word) return false;
+    const before = pos-1 >=0 ? src[pos-1] : '\n';
+    const after = pos+word.length < n ? src[pos+word.length] : '\n';
+    const isId = (c) => /[A-Za-z0-9_]/.test(c);
+    return !isId(before) && !isId(after);
+  }
+
+  while(i<n){
+    const c = src[i];
+
+    // 文字列内処理
+    if(inString){
+      out += c;
+      if(escape){ escape = false; }
+      else if(c === '\\') { escape = true; }
+      else if(c === stringDelim){ inString = false; stringDelim = ''; }
+      i++;
+      continue;
+    }
+
+    // 文字列開始検出
+    if(c === '"' || c === "'"){
+      inString = true; stringDelim = c; out += c; i++; continue;
+    }
+
+    // 行コメント // を検出
+    if(c === '/' && i+1 < n && src[i+1] === '/'){
+      // スキップして行末まで
+      i += 2;
+      while(i<n && src[i] !== '\n') i++;
+      // 行末の改行は保持
+      if(i<n && src[i] === '\n'){ out += '\n'; i++; }
+      continue;
+    }
+
+    // ブロックコメント /* ... */ を検出
+    if(c === '/' && i+1 < n && src[i+1] === '*'){
+      i += 2;
+      while(i+1<n && !(src[i] === '*' && src[i+1] === '/')){
+        i++;
+      }
+      if(i+1<n){ i+=2; }
+      continue;
+    }
+
+    // annotation キーワード検出（識別子境界あり）
+    if(startsWordAt(i, 'annotation')){
+      // advance to '('
+      let j = i + 'annotation'.length;
+      // skip spaces
+      while(j<n && /[\s\t\r\n]/.test(src[j])) j++;
+      if(j<n && src[j] === '('){
+        // skip balanced parentheses (ネストを考慮)
+        let depth = 0; let k = j;
+        while(k<n){
+          const ch = src[k];
+          if(ch === '"' || ch === "'"){
+            // skip string literal inside annotation
+            const delim = ch; k++;
+            while(k<n){ if(src[k] === '\\') { k+=2; } else if(src[k] === delim){ k++; break; } else k++; }
+            continue;
+          }
+          if(ch === '(') { depth++; }
+          else if(ch === ')') { depth--; if(depth === 0){ k++; break; } }
+          k++;
+        }
+        // skip trailing spaces and optional semicolon or comma
+        while(k<n && /[\s\t\r\n]/.test(src[k])) k++;
+        if(k<n && src[k] === ';') k++;
+        // Advance i to k (effectively removing annotation(...); )
+        i = k; continue;
+      }
+      // もし '(' が続かないなら通常の識別子として扱う
+    }
+
+    // comment= "..." のような属性の削除
+    // オプションで有効/無効
+    if(opts.removeCommentAttr && startsWordAt(i, 'comment')){
+      // lookahead for '='
+      let j = i + 'comment'.length;
+      while(j<n && /[ \t\r\n]/.test(src[j])) j++;
+      if(j<n && src[j] === '='){
+        j++;
+        while(j<n && /[ \t\r\n]/.test(src[j])) j++;
+        // value が文字列なら文字列をスキップ
+        if(j<n && (src[j] === '"' || src[j] === "'")){
+          const delim = src[j]; j++;
+          while(j<n){ if(src[j] === '\\') { j+=2; } else if(src[j] === delim){ j++; break; } else j++; }
+        } else if(j<n && src[j] === '('){
+          // ()=> expression in parentheses: skip balanced
+          let depth = 0; while(j<n){ if(src[j] === '(') depth++; else if(src[j] === ')'){ depth--; if(depth===0){ j++; break; }} else if(src[j] === '"' || src[j] === "'"){
+            const d=src[j]; j++; while(j<n){ if(src[j]==='\\') j+=2; else if(src[j]===d){ j++; break; } else j++; }
+          } j++; }
+        } else {
+          // simple token: skip until comma, semicolon or whitespace
+          while(j<n && !/[,;\n\r]/.test(src[j])) j++;
+        }
+        // optionally trailing comma
+        while(j<n && /[ \t\r\n]/.test(src[j])) j++;
+        if(j<n && src[j] === ',') j++;
+        i = j; continue;
+      }
+    }
+
+    // info= や documentation= 属性の除去（オプション）
+    if(opts.removeInfoAttr && (startsWordAt(i, 'info') || startsWordAt(i, 'documentation'))){
+      const kword = startsWordAt(i,'info') ? 'info' : 'documentation';
+      let j = i + kword.length;
+      while(j<n && /[ \t\r\n]/.test(src[j])) j++;
+      if(j<n && src[j] === '='){
+        j++;
+        while(j<n && /[ \t\r\n]/.test(src[j])) j++;
+        if(j<n && (src[j] === '"' || src[j] === "'")){
+          const delim = src[j]; j++;
+          while(j<n){ if(src[j] === '\\'){ j+=2; } else if(src[j] === delim){ j++; break; } else j++; }
+        } else if(j<n && src[j] === '('){
+          let depth=0; while(j<n){ if(src[j] === '(') depth++; else if(src[j] === ')'){ depth--; if(depth===0){ j++; break; }} else if(src[j] === '"' || src[j] === "'"){
+            const d=src[j]; j++; while(j<n){ if(src[j]==='\\') j+=2; else if(src[j]===d){ j++; break; } else j++; }
+          } j++; }
+        } else { while(j<n && !/[,;\n\r]/.test(src[j])) j++; }
+        while(j<n && /[ \t\r\n]/.test(src[j])) j++;
+        if(j<n && src[j] === ',') j++;
+        i = j; continue;
+      }
+    }
+
+    // それ以外は通常の文字を出力
+    out += c; i++;
+  }
+
+  return out;
+}
+
+// 簡易フォーマッタ（インデント調整）
+function simpleFormat(code){
+  let indent=0; let out='';
+  let i=0, n=code.length;
+  let inString=false, delim='', esc=false;
+  for(i=0;i<n;i++){
+    const c = code[i];
+    if(inString){ out += c; if(esc){ esc=false;} else if(c === '\\') esc=true; else if(c===delim) inString=false; continue; }
+    if(c === '"' || c === "'"){ inString=true; delim=c; out+=c; continue; }
+    if(c === '{' || c === '('){ out += c; if(c === '{') { indent++; out += '\n' + '  '.repeat(indent); } continue; }
+    if(c === '}'){ indent = Math.max(0, indent-1); out += '\n' + '  '.repeat(indent) + c; continue; }
+    if(c === ';'){ out += c + '\n' + '  '.repeat(indent); continue; }
+    out += c;
+  }
+  return out;
+}
+
+// UI
+const inputEl = document.getElementById('input');
+const outputEl = document.getElementById('output');
+const cleanBtn = document.getElementById('cleanBtn');
+const copyBtn = document.getElementById('copyBtn');
+const downloadBtn = document.getElementById('downloadBtn');
+const clearBtn = document.getElementById('clearBtn');
+const formatBtn = document.getElementById('formatBtn');
+
+cleanBtn.addEventListener('click', ()=>{
+  const src = inputEl.value;
+  const opts = { removeCommentAttr: document.getElementById('removeCommentAttr').checked,
+                 removeInfoAttr: document.getElementById('removeInfoAttr').checked };
+  try{
+    const cleaned = cleanModelica(src, opts);
+    outputEl.value = cleaned;
+  }catch(e){ alert('処理中にエラーが発生しました: '+e.message); }
+});
+
+formatBtn.addEventListener('click', ()=>{
+  const txt = outputEl.value || inputEl.value;
+  if(!txt) return;
+  outputEl.value = simpleFormat(txt);
+});
+
+copyBtn.addEventListener('click', async ()=>{
+  const text = outputEl.value;
+  if(!text) return alert('コピーするテキストが空です');
+  try{
+    await navigator.clipboard.writeText(text);
+    alert('クリップボードにコピーしました');
+  }catch(e){
+    // フォールバック
+    outputEl.select(); document.execCommand('copy'); alert('クリップボードにコピーしました (フォールバック)');
+  }
+});
+
+downloadBtn.addEventListener('click', ()=>{
+  const text = outputEl.value;
+  if(!text) return alert('出力が空です');
+  const blob = new Blob([text], {type:'text/plain;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = 'cleaned_modelica.mo'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+});
+
+clearBtn.addEventListener('click', ()=>{ if(confirm('入力と出力をクリアしますか？')){ inputEl.value=''; outputEl.value=''; } });
+
+// 例の挿入（任意）
+inputEl.value = 'model Test\n  Real x; // これは説明\n  /* ブロックコメント */\n  annotation(Special(version="1.0"), uses(Modelica));\nend Test;';
+</script>
+</body>
+</html>
